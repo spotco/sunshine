@@ -2163,7 +2163,11 @@ namespace stream {
     broadcast_shutdown_event->reset();
 
     // spotcobuild: restore idle UDP probe listeners after stream ports are free
-    spotcobuild::start_udp_probe_idle_listeners();
+    // (skip when Sunshine itself is shutting down)
+    auto shutdown_event = mail::man->event<bool>(mail::shutdown);
+    if (!shutdown_event || !shutdown_event->peek()) {
+      spotcobuild::start_udp_probe_idle_listeners();
+    }
   }
 
   /**

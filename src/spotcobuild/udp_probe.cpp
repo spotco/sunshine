@@ -112,25 +112,80 @@ bool payload_is_probe(const char *data, std::size_t bytes) {
 }
 
 // --- idle listeners (active while broadcast is down) ---
-std::mutex g_idle_mu;
-std::atomic<bool> g_idle_running {false};
-std::unique_ptr<boost::asio::io_context> g_idle_io;
-std::unique_ptr<std::thread> g_idle_thread;
-std::unique_ptr<udp::socket> g_idle_video;
-std::unique_ptr<udp::socket> g_idle_audio;
-std::unique_ptr<udp::socket> g_idle_control;
+struct idle_listener_state_t {
+  std::mutex mu;
+  std::atomic<bool> running {false};
+  std::unique_ptr<boost::asio::io_context> io;
+  std::unique_ptr<std::thread> thread;
+  std::unique_ptr<udp::socket> video;
+  std::unique_ptr<udp::socket> audio;
+  std::unique_ptr<udp::socket> control;
+
+  void stop(bool log_stop) {
+    std::unique_ptr<std::thread> thread_to_join;
+    bool was_running = false;
+    {
+      std::lock_guard lg(mu);
+      was_running = running.exchange(false);
+      if (!was_running && !thread && !io && !video && !audio && !control) {
+        return;
+      }
+      if (io) {
+        io->stop();
+      }
+      auto close_sock = [](std::unique_ptr<udp::socket> &s) {
+        if (s && s->is_open()) {
+          boost::system::error_code ec;
+          s->close(ec);
+        }
+        s.reset();
+      };
+      close_sock(video);
+      close_sock(audio);
+      close_sock(control);
+      thread_to_join = std::move(thread);
+    }
+
+    if (thread_to_join && thread_to_join->joinable()) {
+      if (thread_to_join->get_id() == std::this_thread::get_id()) {
+        thread_to_join->detach();
+      } else {
+        thread_to_join->join();
+      }
+    }
+    thread_to_join.reset();
+
+    {
+      std::lock_guard lg(mu);
+      if (!running.load()) {
+        io.reset();
+      }
+    }
+
+    if (log_stop && was_running) {
+      BOOST_LOG(info) << "udp_probe idle: stopped";
+    }
+  }
+
+  ~idle_listener_state_t() {
+    // Defense-in-depth: never destroy a joinable std::thread during static teardown.
+    stop(false);
+  }
+};
+
+idle_listener_state_t g_idle;
 
 void idle_recv_loop(udp::socket &sock, udp_probe_channel_e channel, std::shared_ptr<std::array<char, 2048>> buf) {
   auto peer = std::make_shared<udp::endpoint>();
   sock.async_receive_from(boost::asio::buffer(*buf), *peer,
     [&sock, channel, buf, peer](const boost::system::error_code &ec, std::size_t bytes) {
-      if (!g_idle_running || ec == boost::asio::error::operation_aborted) {
+      if (!g_idle.running || ec == boost::asio::error::operation_aborted) {
         return;
       }
       if (!ec && bytes) {
         handle_udp_probe_datagram(channel, sock, *peer, buf->data(), bytes);
       }
-      if (g_idle_running && sock.is_open()) {
+      if (g_idle.running && sock.is_open()) {
         idle_recv_loop(sock, channel, buf);
       }
     });
@@ -139,7 +194,7 @@ void idle_recv_loop(udp::socket &sock, udp_probe_channel_e channel, std::shared_
 bool open_idle_sock(std::unique_ptr<udp::socket> &out, std::uint16_t port, const char *label) {
   boost::system::error_code ec;
   auto protocol = udp::v4();
-  out = std::make_unique<udp::socket>(*g_idle_io);
+  out = std::make_unique<udp::socket>(*g_idle.io);
   out->open(protocol, ec);
   if (ec) {
     BOOST_LOG(error) << "udp_probe idle: open " << label << " failed: " << ec.message();
@@ -205,63 +260,40 @@ bool handle_udp_probe_datagram(udp_probe_channel_e channel, udp::socket &sock, c
 }
 
 void stop_udp_probe_idle_listeners() {
-  std::lock_guard lg(g_idle_mu);
-  if (!g_idle_running.load()) {
-    return;
-  }
-  g_idle_running.store(false);
-  if (g_idle_io) {
-    g_idle_io->stop();
-  }
-  auto close_sock = [](std::unique_ptr<udp::socket> &s) {
-    if (s && s->is_open()) {
-      boost::system::error_code ec;
-      s->close(ec);
-    }
-    s.reset();
-  };
-  close_sock(g_idle_video);
-  close_sock(g_idle_audio);
-  close_sock(g_idle_control);
-  if (g_idle_thread && g_idle_thread->joinable()) {
-    g_idle_thread->join();
-  }
-  g_idle_thread.reset();
-  g_idle_io.reset();
-  BOOST_LOG(info) << "udp_probe idle: stopped";
+  g_idle.stop(true);
 }
 
 void start_udp_probe_idle_listeners() {
-  std::lock_guard lg(g_idle_mu);
-  if (g_idle_running.load()) {
+  std::lock_guard lg(g_idle.mu);
+  if (g_idle.running.load()) {
     return;
   }
-  g_idle_io = std::make_unique<boost::asio::io_context>();
-  g_idle_running.store(true);
+  g_idle.io = std::make_unique<boost::asio::io_context>();
+  g_idle.running.store(true);
 
   // GameStream offsets from HTTP base (same as stream::VIDEO/CONTROL/AUDIO_STREAM_PORT).
   const auto video_port = net::map_port(9);
   const auto audio_port = net::map_port(11);
   const auto control_port = net::map_port(10);
 
-  open_idle_sock(g_idle_video, video_port, "video");
-  open_idle_sock(g_idle_audio, audio_port, "audio");
+  open_idle_sock(g_idle.video, video_port, "video");
+  open_idle_sock(g_idle.audio, audio_port, "audio");
   // Do not idle-bind control: ENet owns 47999 during/after sessions; fighting that bind
   // confuses Test Host UDP and can leave Windows ACLs/sockets in a bad state.
   BOOST_LOG(info) << "udp_probe idle: skipping control UDP " << control_port
                   << " (ENet-only; avoids fighting control stream / Windows bind)";
 
-  if (g_idle_video) {
-    idle_recv_loop(*g_idle_video, udp_probe_channel_e::video, std::make_shared<std::array<char, 2048>>());
+  if (g_idle.video) {
+    idle_recv_loop(*g_idle.video, udp_probe_channel_e::video, std::make_shared<std::array<char, 2048>>());
   }
-  if (g_idle_audio) {
-    idle_recv_loop(*g_idle_audio, udp_probe_channel_e::audio, std::make_shared<std::array<char, 2048>>());
+  if (g_idle.audio) {
+    idle_recv_loop(*g_idle.audio, udp_probe_channel_e::audio, std::make_shared<std::array<char, 2048>>());
   }
 
-  g_idle_thread = std::make_unique<std::thread>([]() {
+  g_idle.thread = std::make_unique<std::thread>([]() {
     platf::set_thread_name("udp_probe_idle");
-    if (g_idle_io) {
-      g_idle_io->run();
+    if (g_idle.io) {
+      g_idle.io->run();
     }
   });
 }
@@ -281,7 +313,7 @@ nlohmann::json udp_probe_health_snapshot() {
   j["last_video_ms"] = g_last_video_ms.load(std::memory_order_relaxed);
   j["last_audio_ms"] = g_last_audio_ms.load(std::memory_order_relaxed);
   j["last_control_ms"] = g_last_control_ms.load(std::memory_order_relaxed);
-  j["idle_listeners"] = g_idle_running.load();
+  j["idle_listeners"] = g_idle.running.load();
   return j;
 }
 

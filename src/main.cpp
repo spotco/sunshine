@@ -75,6 +75,9 @@ std::map<std::string_view, std::function<int(const char *name, int argc, char **
      (void) argc;
      (void) argv;
      spotcobuild::init_from_config();
+     auto udp_probe_idle_guard = util::fail_guard([]() {
+       spotcobuild::stop_udp_probe_idle_listeners();
+     });
      return spotcobuild::run_diagnostics_cli();
    }},
 #ifdef _WIN32
@@ -228,6 +231,9 @@ int main(int argc, char *argv[]) {
   BOOST_LOG(info) << "spotcobuild: binary build time: " << __DATE__ << " " << __TIME__
                   << " (main.cpp compile); exe mtime logged by drop-in notes separately";
   spotcobuild::init_from_config();
+  auto udp_probe_idle_guard = util::fail_guard([]() {
+    spotcobuild::stop_udp_probe_idle_listeners();
+  });
 
   // Log publisher metadata
   log_publisher_data();
@@ -486,6 +492,8 @@ int main(int argc, char *argv[]) {
 
   task_pool.stop();
   task_pool.join();
+
+  spotcobuild::stop_udp_probe_idle_listeners();
 
 #ifdef _WIN32
   // Restore global NVIDIA control panel settings
